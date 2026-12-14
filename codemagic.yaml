@@ -1,0 +1,159 @@
+workflows:
+  build-ios-ipa:
+    name: Build iOS IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      vars:
+        APP_NAME: "GamePort"
+        BUNDLE_ID: "com.custom.gameport"
+        IOS_DEPLOYMENT_TARGET: "15.0"
+    scripts:
+      - name: 1. Prepare Source and TAR Archive
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          ROOT_DIR="$(pwd)"
+          SRC_DIR="$ROOT_DIR"
+
+          ZIP_FILE="$(find "$ROOT_DIR" -maxdepth 2 -name "*.zip" | head -n 1 || true)"
+          if [ -n "$ZIP_FILE" ]; then
+            rm -rf "$ROOT_DIR/extracted_source"
+            mkdir -p "$ROOT_DIR/extracted_source"
+            unzip -q -o "$ZIP_FILE" -d "$ROOT_DIR/extracted_source"
+          fi
+
+          CMAKE_FILE="$(find "$ROOT_DIR" -maxdepth 4 -name "CMakeLists.txt" | head -n 1 || true)"
+          if [ -n "$CMAKE_FILE" ]; then
+            SRC_DIR="$(dirname "$CMAKE_FILE")"
+          fi
+
+          TAR_FILE="$(find "$ROOT_DIR" -maxdepth 4 -name "*.tar" | head -n 1 || true)"
+
+          if [ -n "${CM_ENV:-}" ]; then
+            {
+              printf 'export ROOT_DIR="%s"\n' "$ROOT_DIR"
+              printf 'export SRC_DIR="%s"\n' "$SRC_DIR"
+              printf 'export TAR_FILE="%s"\n' "$TAR_FILE"
+            } >> "$CM_ENV"
+          fi
+
+          echo "SRC_DIR=$SRC_DIR"
+          echo "TAR_FILE=$TAR_FILE"
+
+      - name: 2. Extract TAR and Build Dependencies
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          if [ -n "${CM_ENV:-}" ] && [ -f "$CM_ENV" ]; then
+            set -a
+            source "$CM_ENV"
+            set +a
+          fi
+
+          : "${ROOT_DIR:=$(pwd)}"
+          : "${SRC_DIR:=$(pwd)}"
+          : "${TAR_FILE:=}"
+          : "${IOS_DEPLOYMENT_TARGET:=15.0}"
+
+          DEPS_PREFIX="$ROOT_DIR/ios_deps"
+          mkdir -p "$DEPS_PREFIX/include" "$DEPS_PREFIX/lib"
+
+          if [ -n "$TAR_FILE" ] && [ -f "$TAR_FILE" ]; then
+            TAR_WORK="$ROOT_DIR/tar_extract"
+            rm -rf "$TAR_WORK"
+            mkdir -p "$TAR_WORK"
+            tar -xf "$TAR_FILE" -C "$TAR_WORK"
+
+            find "$TAR_WORK" -type f -name "*.a" -exec cp {} "$DEPS_PREFIX/lib/" \; || true
+            find "$TAR_WORK" -type d -name "include" -exec cp -R {}/. "$DEPS_PREFIX/include/" \; || true
+          else
+            echo "Warning: No .tar archive found."
+          fi
+
+          ls -la "$DEPS_PREFIX/lib"
+
+      - name: 3. Build CMake for iOS and Package IPA
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          if [ -n "${CM_ENV:-}" ] && [ -f "$CM_ENV" ]; then
+            set -a
+            source "$CM_ENV"
+            set +a
+          fi
+
+          : "${ROOT_DIR:=$(pwd)}"
+          : "${SRC_DIR:=$(pwd)}"
+          : "${APP_NAME:=GamePort}"
+          : "${BUNDLE_ID:=com.custom.gameport}"
+          : "${IOS_DEPLOYMENT_TARGET:=15.0}"
+
+          BUILD_DIR="$ROOT_DIR/build_ios"
+          STAGE_DIR="$ROOT_DIR/ipa_stage"
+          DEPS_PREFIX="$ROOT_DIR/ios_deps"
+          rm -rf "$BUILD_DIR" "$STAGE_DIR"
+          mkdir -p "$BUILD_DIR" "$STAGE_DIR/Payload/${APP_NAME}.app"
+
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+
+          cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
+            -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+            -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
+            -DCMAKE_PREFIX_PATH="$DEPS_PREFIX" \
+            -DCMAKE_C_FLAGS="-I$DEPS_PREFIX/include" \
+            -DCMAKE_CXX_FLAGS="-I$DEPS_PREFIX/include"
+
+          cmake --build "$BUILD_DIR" --config Release -- \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          BUILT_APP="$(find "$BUILD_DIR" -type d -name "*.app" | head -n 1 || true)"
+          if [ -n "$BUILT_APP" ]; then
+            rm -rf "$STAGE_DIR/Payload/${APP_NAME}.app"
+            cp -R "$BUILT_APP" "$STAGE_DIR/Payload/${APP_NAME}.app"
+          else
+            EXEC_BIN="$(find "$BUILD_DIR" -type f -perm +111 ! -name "*.*" | head -n 1 || true)"
+            if [ -z "$EXEC_BIN" ]; then
+              echo "Error: No built .app or executable binary found in $BUILD_DIR"
+              exit 1
+            fi
+            cp "$EXEC_BIN" "$STAGE_DIR/Payload/${APP_NAME}.app/${APP_NAME}"
+            chmod +x "$STAGE_DIR/Payload/${APP_NAME}.app/${APP_NAME}"
+
+            cat > "$STAGE_DIR/Payload/${APP_NAME}.app/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>${APP_NAME}</string>
+            <key>CFBundleIdentifier</key>
+            <string>${BUNDLE_ID}</string>
+            <key>CFBundleName</key>
+            <string>${APP_NAME}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>${IOS_DEPLOYMENT_TARGET}</string>
+          </dict>
+          </plist>
+          EOF
+          fi
+
+          (cd "$STAGE_DIR" && zip -qry "$ROOT_DIR/${APP_NAME}.ipa" Payload)
+          ls -lh "$ROOT_DIR/${APP_NAME}.ipa"
+
+    artifacts:
+      - "*.ipa"
